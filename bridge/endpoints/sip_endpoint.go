@@ -9,10 +9,11 @@ import (
 	"github.com/emiago/diago"
 	"github.com/emiago/diago/media"
 	msdk "github.com/livekit/media-sdk"
-	msdkrtp "github.com/livekit/media-sdk/rtp"
+
 	msdksdp "github.com/livekit/media-sdk/sdp"
 
 	"gotgcalls/bridge/pcm"
+	"gotgcalls/bridge/pipeline"
 )
 
 type SIPDialog interface {
@@ -21,8 +22,10 @@ type SIPDialog interface {
 }
 
 type SipEndpoint struct {
+	TonePT int
+	Sink   *pipeline.PacketSink
 	// LKCodec is the LiveKit media-sdk codec implementation used for RTP encode/decode.
-	LKCodec msdkrtp.AudioCodec
+	LKCodec msdk.AudioCodec
 	// LKSDPName is the SDP codec name used to resolve LKCodec.
 	LKSDPName string
 
@@ -30,6 +33,7 @@ type SipEndpoint struct {
 	Codec     media.Codec
 
 	// RTP IO (diago).
+	session   *media.MediaSession
 	rtpReader media.RTPReader
 	rtpWriter media.RTPWriter
 
@@ -99,17 +103,11 @@ func NewSipEndpoint(dialog SIPDialog, cfg SIPMediaConfig) (*SipEndpoint, error) 
 	rtpWriter := dialog.Media().RTPPacketWriter.Writer()
 
 	// Map negotiated diago codec to media-sdk SDP name (canonicalized).
-	sdpName := media.CanonicalSDPName(codec)
-	if strings.TrimSpace(sdpName) == "" {
-		return nil, fmt.Errorf("cannot map sip codec %q to media-sdk", codec.Name)
+	sdpName := codec.Name
+	audioCodec, err := AudioCodec(codec)
+	if err != nil {
+		return nil, err
 	}
-
-	lk := msdksdp.CodecByName(sdpName)
-	audioCodec, ok := lk.(msdkrtp.AudioCodec)
-	if !ok || audioCodec == nil || !msdk.CodecEnabled(lk) {
-		return nil, fmt.Errorf("media-sdk codec not available: %q (did you enable build tags / imports?)", sdpName)
-	}
-
 	info := audioCodec.Info()
 
 	frameDur := cfg.FrameDuration
@@ -117,23 +115,31 @@ func NewSipEndpoint(dialog SIPDialog, cfg SIPMediaConfig) (*SipEndpoint, error) 
 		frameDur = 20 * time.Millisecond
 	}
 
-	return &SipEndpoint{
-		LKCodec:      audioCodec,
+	tonePT := -1
+	for _, negotiated := range session.CommonCodecs() {
+		if strings.EqualFold(negotiated.Name, "telephone-event") {
+			tonePT = int(negotiated.PayloadTypeRecv())
+		}
+	}
+	return &SipEndpoint{TonePT: tonePT, Sink: &pipeline.PacketSink{Writer: dialog.Media().RTPPacketWriter, Codec: codec},
+		session: session, LKCodec: audioCodec,
 		LKSDPName:    sdpName,
-		FrameSize:    int(float64(info.SampleRate)*frameDur.Seconds()) * max(1, codec.NumChannels) * 2,
+		FrameSize:    int(float64(info.SampleRate)*frameDur.Seconds()) * 2,
 		Codec:        codec,
 		rtpReader:    rtpReader,
 		rtpWriter:    rtpWriter,
 		SampleRate:   info.SampleRate,
 		RTPClockRate: info.RTPClockRate,
-		Channels:     max(1, codec.NumChannels),
+		Channels:     1,
 		FrameDur:     frameDur,
 		EnableJitter: cfg.JitterMinPackets > 0,
 	}, nil
 }
 
 func (s *SipEndpoint) Close() {
-	// no-op (media-sdk pipeline lives in bridge)
+	if s.session != nil {
+		_ = s.session.StopRTP(0, 0)
+	}
 }
 
 func (s *SipEndpoint) PayloadType() uint8 {
@@ -154,4 +160,17 @@ func (s *SipEndpoint) Format() pcm.AudioFormat {
 		Channels:   s.Channels,
 		FrameDur:   s.FrameDur,
 	}
+}
+
+func AudioCodec(codec media.Codec) (msdk.AudioCodec, error) {
+	t := msdksdp.CodecByNameWith(nil, codec.Name)
+	if t != nil {
+		_, create, ok := t.Supports(msdk.CodecConfig{SampleRate: int(codec.SampleRate), Channels: codec.NumChannels})
+		if ok && create != nil {
+			if a, ok := create().(msdk.AudioCodec); ok {
+				return a, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("unavailable codec %s", codec.Name)
 }

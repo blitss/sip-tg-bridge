@@ -5,8 +5,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"strings"
-	"time"
+	"sync"
+	"syscall"
 
 	"gotgcalls/bridge"
 	"gotgcalls/third_party/ubot"
@@ -14,7 +14,9 @@ import (
 	"github.com/Laky-64/gologging"
 	tg "github.com/amarnathcjd/gogram/telegram"
 	"github.com/emiago/diago"
+	"github.com/emiago/diago/media"
 	"github.com/emiago/sipgo"
+	"gotgcalls/third_party/ntgcalls"
 )
 
 func main() {
@@ -22,7 +24,7 @@ func main() {
 	gologging.SetLevel(gologging.WarnLevel)
 	gologging.GetLogger("ntgcalls").SetLevel(gologging.InfoLevel)
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
 	configPath := "config.yaml"
@@ -36,9 +38,18 @@ func main() {
 		os.Exit(1)
 	}
 
-	slog.Info("telegram app", "app_id", cfg.TGAppID)
+	media.RTPPortStart, media.RTPPortEnd = cfg.RTPStart, cfg.RTPEnd
+	if len(os.Args) > 2 && os.Args[2] == "--check" {
+		p, e := ntgcalls.GetProtocol()
+		if e != nil {
+			slog.Error("NTgCalls", "error", e)
+			os.Exit(1)
+		}
+		slog.Info("configuration valid", "native", ntgcalls.Version(), "versions", p.Versions, "codecs", bridge.SIPCodecs(cfg))
+		return
+	}
 	tgClient, err := tg.NewClient(tg.ClientConfig{
-		AppID:   cfg.TGAppID,
+		AppID: cfg.TGAppID, Session: cfg.TGSession,
 		AppHash: cfg.TGAppHash,
 	})
 	if err != nil {
@@ -52,12 +63,15 @@ func main() {
 
 	if me, err := tgClient.GetMe(); err == nil && me != nil {
 		logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-		logger.Info("telegram session", "self_id", me.ID, "first_name", me.FirstName, "last_name", me.LastName, "username", me.Username)
-		logger.Info("telegram target", "target_user_id", cfg.TGUserID)
+		logger.Info("telegram signed in", "self_id", me.ID)
 	} else if err != nil {
 		slog.Warn("telegram getMe failed", "error", err)
 	}
 
+	if err := resolveAliases(tgClient, &cfg); err != nil {
+		slog.Error("Telegram route resolution failed", "error", err)
+		os.Exit(1)
+	}
 	tgBridge := ubot.NewInstance(tgClient)
 
 	ua, err := sipgo.NewUA()
@@ -66,90 +80,75 @@ func main() {
 		os.Exit(1)
 	}
 
-	udpTransport := diago.Transport{
-		Transport:    "udp",
-		BindHost:     "0.0.0.0",
-		BindPort:     cfg.SIPBindPort,
-		ExternalHost: cfg.SIPExternalIP,
-	}
-	tcpTransport := diago.Transport{
-		Transport:    "tcp",
-		BindHost:     "0.0.0.0",
-		BindPort:     cfg.SIPBindPort,
-		ExternalHost: cfg.SIPExternalIP,
-	}
+	defer ua.Close()
+	transport := diago.Transport{Transport: cfg.SIPTransport, BindHost: cfg.BindHost, BindPort: cfg.SIPBindPort, ExternalHost: cfg.SIPExternalIP}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 
 	sipBridge := diago.NewDiago(ua,
-		diago.WithTransport(udpTransport),
-		diago.WithTransport(tcpTransport),
-		diago.WithLogger(logger),
+		diago.WithTransport(transport), diago.WithLogger(logger),
 		diago.WithMediaConfig(diago.MediaConfig{
 			Codecs: bridge.SIPCodecs(cfg),
 		}),
 	)
 
+	var bot *tg.Client
+	var panel func(string, string)
+	if token := os.Getenv("BRIDGE_BOT_TOKEN"); token != "" {
+		bot, err = tg.NewClient(tg.ClientConfig{AppID: cfg.TGAppID, AppHash: cfg.TGAppHash, MemorySession: true, SessionName: "control"})
+		if err != nil || bot.LoginBot(token) != nil {
+			slog.Error("control bot login failed")
+			os.Exit(1)
+		}
+		defer bot.Stop()
+		panel = func(id, text string) {
+			_, err := bot.SendMessage(cfg.TGUserID, text, &tg.SendOptions{ReplyMarkup: keypad(id)})
+			if err != nil {
+				logger.Warn("keypad unavailable, start the bot first")
+			}
+		}
+	}
 	service := bridge.NewService(cfg, sipBridge, tgBridge, logger,
-		bridge.WithNotify(func(chatID int64, text string) {
+		bridge.WithPanel(panel), bridge.WithNotify(func(chatID int64, text string) {
 			if _, err := tgClient.SendMessage(chatID, text); err != nil {
 				logger.Warn("tg notify failed", "chat_id", chatID, "error", err)
 			}
 		}),
 	)
 
-	tgClient.On("message:[!/.]call", func(message *tg.NewMessage) error {
-		if message.SenderID() != cfg.TGUserID {
+	commands := func(m *tg.NewMessage) error {
+		if !m.IsPrivate() || m.SenderID() != cfg.TGUserID {
 			return nil
 		}
-		number := strings.TrimSpace(message.Args())
-		if number == "" {
-			text := strings.TrimSpace(message.Text())
-			parts := strings.Fields(text)
-			if len(parts) > 1 {
-				number = parts[1]
-			}
-		}
-		if number == "" {
-			_, err := message.Reply("Usage: /call +79991004050")
+		if reply := service.Command(ctx, m.SenderID(), m.Text()); reply != "" {
+			_, err := m.Reply(reply)
 			return err
 		}
-		_, err := message.Reply("Dialing...")
-		if err != nil {
-			return err
-		}
-		go func() {
-			if err := service.StartCallFromCommand(ctx, number); err != nil {
-				logger.Warn("call command failed", "error", err, "number", number)
-			}
-		}()
 		return nil
-	})
-
-	if cfg.SIPAuthUser != "" && cfg.SIPAuthPass != "" {
-		go func() {
-			recipient := bridge.SIPRegisterRecipient(cfg)
-			err := sipBridge.Register(ctx, recipient, diago.RegisterOptions{
-				Username:  cfg.SIPAuthUser,
-				Password:  cfg.SIPAuthPass,
-				ProxyHost: cfg.SIPProvider,
-				Expiry:    3600 * time.Second,
-			})
-			if err != nil && ctx.Err() == nil {
-				logger.Warn("sip registration failed", "error", err)
-			}
-		}()
 	}
-
+	tgClient.On("message:^/", commands)
+	if bot != nil {
+		bot.On("message:^/", commands)
+		bot.AddCallbackHandler(string(tg.OnCallbackQuery), func(q *tg.CallbackQuery) error {
+			if !q.IsPrivate() || q.GetSenderID() != cfg.TGUserID {
+				return nil
+			}
+			_, err := q.Answer(service.Button(ctx, q.GetSenderID(), q.DataString()))
+			return err
+		})
+	}
+	var wg sync.WaitGroup
+	for _, line := range service.Lines() {
+		wg.Go(func() { service.Register(ctx, line) })
+	}
 	err = service.Start(ctx)
-
-	// Graceful shutdown
-	logger.Info("shutting down...")
-
-	// Close telegram bridge and client
+	unexpected := ctx.Err() == nil
+	cancel()
+	wg.Wait()
+	service.Wait()
 	tgBridge.Close()
 	tgClient.Stop()
 
-	if err != nil && ctx.Err() == nil {
+	if err != nil && unexpected {
 		slog.Error("bridge stopped with error", "error", err)
 		os.Exit(1)
 	}

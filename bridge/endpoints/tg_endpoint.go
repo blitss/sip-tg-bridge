@@ -141,8 +141,8 @@ func (s *TgEndpoint) SendPCMFrame10ms(pcmFrame []byte) error {
 
 func (s *TgEndpoint) Close() {
 	s.closeOnce.Do(func() {
-		_ = s.ctx.Stop(s.chatID)
 		close(s.done)
+		_ = s.ctx.Stop(s.chatID)
 		if s.onClose != nil {
 			s.onClose(s.chatID)
 		}

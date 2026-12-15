@@ -1,0 +1,35 @@
+# Split-host PBX example. Replace the three Telegram placeholders in your private copy.
+telegram:
+  app_id: 12345
+  app_hash: REPLACE_ME
+  session: session.dat
+  user_id: 123456789
+bind_host: 10.77.0.2
+trusted_sip_ips: [10.77.0.1]
+rtp_port_range: [24000, 24099]
+sip:
+  provider_host: 10.77.0.1:5064
+  bind_port: 5062
+  transport: udp
+  auth_user: ""
+  auth_password: ""
+  auth_realm: ""
+  external_ip: "10.77.0.2"
+  dtmf_enabled: true
+  early_media: true
+# Explicit TG caller ID -> SIP destination. Disabled until configured.
+inbound_routes: {}
+#  123456789: "101"
+telegram_aliases: {}
+#  "@alice": "102"
+#  "+12025550123": "103"
+sip_routes: {}
+#  "sales": 123456789
+lines: {}
+#  office:
+#    provider_host: pbx.example.org:5060
+#    auth_user: "200"
+#    auth_password: "REPLACE_ME"
+audio: {sample_rate: 48000, channels: 1, frame_ms: 20}
+call: {establish_timeout: 45s, max_active_calls: 1}
+jitter: {min_packets: 1, drift_target_frames: 3, drift_max_burst: 2}

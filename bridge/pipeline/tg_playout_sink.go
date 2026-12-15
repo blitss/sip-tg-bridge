@@ -21,8 +21,8 @@ type tgPlayoutSink struct {
 	out            *pcm.PCMPlayoutBuffer
 
 	// scratch
-	tmp  msdk.PCM16Sample
-	b    []byte
+	tmp msdk.PCM16Sample
+	b   []byte
 }
 
 func newTGPlayoutSink(sampleRate int, inCh int, outCh int, outFrameSize int, out *pcm.PCMPlayoutBuffer) *tgPlayoutSink {

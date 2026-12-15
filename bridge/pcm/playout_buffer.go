@@ -41,6 +41,9 @@ func (b *PCMPlayoutBuffer) WriteFrame(frame []byte) {
 		return
 	}
 	b.mu.Lock()
+	if len(b.buf) >= 50*b.frameSize {
+		b.buf = b.buf[b.frameSize:]
+	}
 	b.buf = append(b.buf, frame...)
 	b.mu.Unlock()
 }
@@ -94,7 +97,7 @@ func (b *PCMPlayoutBuffer) ReadIntoAdjust(dst []byte, adjustSamples int) (ok boo
 	}
 
 	// PCM16 => 2 bytes/sample. If frameSize isn't even, fall back to exact copy.
-	if b.frameSize%2 != 0 {
+	if b.frameSize%2 != 0 || b.frameSize < 6 {
 		if len(b.buf) < b.frameSize {
 			for i := range dst {
 				dst[i] = 0
@@ -126,7 +129,7 @@ func (b *PCMPlayoutBuffer) ReadIntoAdjust(dst []byte, adjustSamples int) (ok boo
 		// off must be even and within bounds (caller ensures).
 		return int16(uint16(p[off]) | uint16(p[off+1])<<8)
 	}
-	abs16 := func(v int16) int32 {
+	abs16 := func(v int32) int32 {
 		if v < 0 {
 			return int32(-v)
 		}
@@ -157,9 +160,9 @@ func (b *PCMPlayoutBuffer) ReadIntoAdjust(dst []byte, adjustSamples int) (ok boo
 			c := readS16(p, off+2)
 
 			// Energy around boundary (prefer near-silence).
-			e := abs16(bb) + abs16(a) + abs16(c)
+			e := abs16(int32(bb)) + abs16(int32(a)) + abs16(int32(c))
 			// Discontinuity (prefer minimal jump).
-			d := abs16(bb-a) + abs16(c-bb)
+			d := abs16(int32(bb)-int32(a)) + abs16(int32(c)-int32(bb))
 
 			// Bonus for zero-crossing around bb (sign change).
 			z := int32(0)
