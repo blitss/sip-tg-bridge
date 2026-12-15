@@ -68,7 +68,7 @@ func (h *silenceFiller) isSilenceSuppression(header *prtp.Header) (bool, int) {
 
 func (h *silenceFiller) fillWithSilence(framesToFill int) error {
 	for ; framesToFill > 0; framesToFill-- {
-		silence := make(msdk.PCM16Sample, h.samplesPerFrame)
+		silence := make(msdk.PCM16Sample, h.pcmSink.SampleRate()/msdkrtp.DefFramesPerSec)
 		if err := h.pcmSink.WriteSample(silence); err != nil {
 			return err
 		}

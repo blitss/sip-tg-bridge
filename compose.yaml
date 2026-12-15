@@ -1,0 +1,14 @@
+services:
+  bridge:
+    build: .
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 30s
+    tmpfs: [/tmp]
+    environment:
+      - BRIDGE_BOT_TOKEN
+    volumes:
+      - ./data:/data

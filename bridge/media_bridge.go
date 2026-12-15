@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emiago/diago/media"
@@ -20,17 +21,18 @@ import (
 )
 
 type MediaBridge struct {
-	ctx           context.Context
-	cancel        context.CancelFunc
-	logger        *slog.Logger
-	sipFormat     pcm.AudioFormat
-	tgFormat      pcm.AudioFormat
-	sip           *endpoints.SipEndpoint
-	tg            *endpoints.TgEndpoint
-	sipToTGBuffer *pcm.PCMPlayoutBuffer
-	driftTarget   int
-	driftMaxBurst int
-	wg            sync.WaitGroup
+	received, missing, underflows, tones atomic.Uint64
+	ctx                                  context.Context
+	cancel                               context.CancelFunc
+	logger                               *slog.Logger
+	sipFormat                            pcm.AudioFormat
+	tgFormat                             pcm.AudioFormat
+	sip                                  *endpoints.SipEndpoint
+	tg                                   *endpoints.TgEndpoint
+	sipToTGBuffer                        *pcm.PCMPlayoutBuffer
+	driftTarget                          int
+	driftMaxBurst                        int
+	wg                                   sync.WaitGroup
 
 	// driftAcc accumulates how many 1-sample adjustments we should apply.
 	// Positive => consume extra samples (shrink backlog), negative => consume fewer (grow backlog).
@@ -83,12 +85,16 @@ func (b *MediaBridge) Start() {
 func (b *MediaBridge) Stop() {
 	b.logger.Info("media bridge stopping")
 	b.cancel()
+	if b.sip != nil {
+		b.sip.Close()
+	}
 	b.wg.Wait()
 	b.logger.Info("media bridge stopped")
 }
 
 func (b *MediaBridge) readSIP() {
 	defer b.wg.Done()
+	defer b.cancel()
 	if b.sip == nil || b.sip.LKCodec == nil {
 		b.logger.Warn("sip media not ready (no codec)")
 		return
@@ -99,7 +105,7 @@ func (b *MediaBridge) readSIP() {
 	}
 
 	// Build LiveKit-like pipeline: jitter -> silence filler -> codec decode -> TG playout buffer.
-	pt := b.sip.PayloadType()
+	pt := b.sip.Codec.PayloadTypeRecv()
 	hc, err := pipeline.BuildSipDecodeChain(pipeline.SipDecodeConfig{
 		Codec:         b.sip.LKCodec,
 		PayloadType:   pt,
@@ -115,6 +121,10 @@ func (b *MediaBridge) readSIP() {
 	}
 	defer hc.Close()
 
+	var lastTone uint32
+	var hadTone bool
+	var prev uint16
+	var seen bool
 	rtpBuf := make([]byte, media.RTPBufSize)
 	pkt := &rtp.Packet{}
 	for {
@@ -133,12 +143,25 @@ func (b *MediaBridge) readSIP() {
 			return
 		}
 
-		// Filter only negotiated payload type.
-		if uint8(pkt.PayloadType) != pt || len(pkt.Payload) == 0 {
+		if int(pkt.PayloadType) == b.sip.TonePT {
+			var event media.DTMFEvent
+			if media.DTMFDecode(pkt.Payload, &event) == nil && event.EndOfEvent && (!hadTone || lastTone != pkt.Timestamp) {
+				hadTone = true
+				lastTone = pkt.Timestamp
+				b.tones.Add(1)
+			}
+		}
+		if seen {
+			if delta := pkt.SequenceNumber - prev; delta > 1 && delta < 32768 {
+				b.missing.Add(uint64(delta - 1))
+			}
+		}
+		seen = true
+		prev = pkt.SequenceNumber
+		if pkt.PayloadType != pt || len(pkt.Payload) == 0 {
 			continue
 		}
-
-		// IMPORTANT: jitter buffer keeps payload references; clone to avoid reuse bugs.
+		b.received.Add(1) // IMPORTANT: jitter buffer keeps payload references; clone to avoid reuse bugs.
 		payload := append([]byte(nil), pkt.Payload...)
 		if err := hc.HandleRTP(&pkt.Header, payload); err != nil {
 			b.logger.Warn("sip rtp handler failed", "error", err)
@@ -149,6 +172,7 @@ func (b *MediaBridge) readSIP() {
 
 func (b *MediaBridge) writeTG() {
 	defer b.wg.Done()
+	defer b.cancel()
 	// TG external mic injection is done in 10ms steps.
 	tgFrameDur := b.tgFormat.FrameDur
 	b.logger.Info("writeTG goroutine started", "tg_frame_dur_ms", tgFrameDur.Milliseconds())
@@ -271,6 +295,7 @@ func pcm16leMonoEnergy(pcm []byte) float64 {
 
 func (b *MediaBridge) writeSIP() {
 	defer b.wg.Done()
+	defer b.cancel()
 	if b.sip == nil || b.sip.LKCodec == nil {
 		b.logger.Warn("sip media not ready (no codec)")
 		return
@@ -287,20 +312,10 @@ func (b *MediaBridge) writeSIP() {
 	defer ticker.Stop()
 	silence := make([]byte, b.tgFormat.FrameBytes())
 
-	pt := b.sip.PayloadType()
 	lkInfo := b.sip.LKCodec.Info()
-	enc, err := pipeline.BuildSipEncodePipeline(pipeline.SipEncodeConfig{
-		Codec:       b.sip.LKCodec,
-		PayloadType: pt,
-		RTPClock:    b.sip.RTPClockRate,
-		SourceRate:  b.tgFormat.SampleRate,
-		RTPWriter:   b.sip.RTPWriter(),
-	})
-	if err != nil {
-		b.logger.Warn("sip encode pipeline failed", "error", err)
-		return
-	}
-	out := enc.Writer
+	enc := b.sip.Sink
+	out := enc.Encode(b.sip.LKCodec, b.tgFormat.SampleRate)
+	defer out.Close()
 
 	// Assemble TG 10ms frames into 20ms PCM16 samples at TG rate.
 	tgSamplesPer10ms := b.tgFormat.FrameBytes() / 2 // interleaved samples
@@ -338,6 +353,9 @@ func (b *MediaBridge) writeSIP() {
 			frame := popFrame(b.tg.SpeakerFrames(), silence)
 			tgFrameCount++
 			isSilence := &frame[0] == &silence[0]
+			if isSilence {
+				b.underflows.Add(1)
+			}
 			if !isSilence {
 				realFrameCount++
 			}

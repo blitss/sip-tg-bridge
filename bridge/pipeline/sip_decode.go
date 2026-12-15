@@ -9,7 +9,7 @@ import (
 )
 
 type SipDecodeConfig struct {
-	Codec         msdkrtp.AudioCodec
+	Codec         msdk.AudioCodec
 	PayloadType   uint8
 	InputChannels int
 	OutputFormat  pcm.AudioFormat
@@ -42,13 +42,17 @@ func BuildSipDecodeChain(cfg SipDecodeConfig) (msdkrtp.HandlerCloser, error) {
 	info := cfg.Codec.Info()
 	clockRate := info.RTPClockRate
 
-	var h msdkrtp.Handler = cfg.Codec.DecodeRTP(sink, cfg.PayloadType)
+	if clockRate == 0 {
+		clockRate = info.SampleRate
+	}
+	decoder := msdkrtp.DecodePCM(pcmSink, cfg.Codec, cfg.PayloadType)
+	var h msdkrtp.Handler = decoder
 	h = newSilenceFiller(h, pcmSink, clockRate, cfg.Log)
 	var hc msdkrtp.HandlerCloser = msdkrtp.NewNopCloser(h)
 	if cfg.EnableJitter {
 		hc = msdkrtp.HandleJitter(hc)
 	}
-	return hc, nil
+	return &decodeCloser{hc, decoder}, nil
 }
 
 type invalidConfig struct {
@@ -62,3 +66,10 @@ func (e invalidConfig) Error() string {
 func errInvalid(field string) error {
 	return invalidConfig{field: field}
 }
+
+type decodeCloser struct {
+	msdkrtp.HandlerCloser
+	decoder msdkrtp.HandlerCloser
+}
+
+func (d *decodeCloser) Close() { d.HandlerCloser.Close(); d.decoder.Close() }

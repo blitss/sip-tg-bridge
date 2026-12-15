@@ -3,6 +3,7 @@ package bridge
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -19,18 +20,30 @@ const (
 	defaultFrameMs     = 20
 )
 
+type Line struct {
+	Provider string `yaml:"provider_host"`
+	User     string `yaml:"auth_user"`
+	Password string `yaml:"auth_password"`
+}
 type Config struct {
-	TGAppID       int32
-	TGAppHash     string
-	TGSession     string
-	TGUserID      int64
-	SIPProvider   string
-	SIPBindPort   int
-	SIPTransport  string
-	SIPExternalIP string
-	SIPAuthUser   string
-	SIPAuthPass   string
-	SIPAuthRealm  string
+	RTPStart, RTPEnd int
+	Trusted          []string
+	Aliases          map[string]string
+	Routes           map[int64]string
+	Destinations     map[string]int64
+	Lines            map[string]Line
+	BindHost         string
+	TGAppID          int32
+	TGAppHash        string
+	TGSession        string
+	TGUserID         int64
+	SIPProvider      string
+	SIPBindPort      int
+	SIPTransport     string
+	SIPExternalIP    string
+	SIPAuthUser      string
+	SIPAuthPass      string
+	SIPAuthRealm     string
 
 	EstablishTimeout time.Duration
 	SampleRate       int
@@ -47,7 +60,14 @@ type Config struct {
 }
 
 type yamlConfig struct {
-	Telegram struct {
+	RTP          []int             `yaml:"rtp_port_range"`
+	Trusted      []string          `yaml:"trusted_sip_ips"`
+	Aliases      map[string]string `yaml:"telegram_aliases"`
+	Routes       map[int64]string  `yaml:"inbound_routes"`
+	Destinations map[string]int64  `yaml:"sip_routes"`
+	Lines        map[string]Line   `yaml:"lines"`
+	BindHost     string            `yaml:"bind_host"`
+	Telegram     struct {
 		AppID   int32  `yaml:"app_id"`
 		AppHash string `yaml:"app_hash"`
 		Session string `yaml:"session"`
@@ -74,9 +94,9 @@ type yamlConfig struct {
 		MaxActiveCalls   int64  `yaml:"max_active_calls"`
 	} `yaml:"call"`
 	Jitter struct {
-		MinPackets        int `yaml:"min_packets"`
-		DriftTargetFrames int `yaml:"drift_target_frames"`
-		DriftMaxBurst     int `yaml:"drift_max_burst"`
+		MinPackets        *int `yaml:"min_packets"`
+		DriftTargetFrames int  `yaml:"drift_target_frames"`
+		DriftMaxBurst     int  `yaml:"drift_max_burst"`
 	} `yaml:"jitter"`
 }
 
@@ -104,12 +124,14 @@ func LoadConfig(path string) (Config, error) {
 	}
 
 	var yc yamlConfig
-	if err := yaml.Unmarshal(data, &yc); err != nil {
+	dec := yaml.NewDecoder(strings.NewReader(string(data)))
+	dec.KnownFields(true)
+	if err := dec.Decode(&yc); err != nil {
 		return Config{}, fmt.Errorf("failed to parse config file: %w", err)
 	}
 
 	// Telegram
-	if yc.Telegram.AppID == 0 {
+	if yc.Telegram.AppID <= 0 {
 		return Config{}, errors.New("telegram.app_id is required")
 	}
 	cfg.TGAppID = yc.Telegram.AppID
@@ -162,6 +184,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 
 	// Audio
+	if yc.Audio.SampleRate < 0 || yc.Audio.Channels < 0 || yc.Audio.FrameMs < 0 || yc.SIP.BindPort < 0 || yc.Jitter.MinPackets != nil && (*yc.Jitter.MinPackets < 0 || *yc.Jitter.MinPackets > 65535) {
+		return Config{}, errors.New("invalid audio, jitter or port setting")
+	}
 	if yc.Audio.SampleRate > 0 {
 		cfg.SampleRate = yc.Audio.SampleRate
 	}
@@ -188,8 +213,8 @@ func LoadConfig(path string) (Config, error) {
 	}
 
 	// Jitter
-	if yc.Jitter.MinPackets > 0 {
-		cfg.JitterMinPackets = uint16(yc.Jitter.MinPackets)
+	if yc.Jitter.MinPackets != nil {
+		cfg.JitterMinPackets = uint16(*yc.Jitter.MinPackets)
 	}
 	if yc.Jitter.DriftTargetFrames > 0 {
 		cfg.DriftTargetFrames = yc.Jitter.DriftTargetFrames
@@ -198,5 +223,55 @@ func LoadConfig(path string) (Config, error) {
 		cfg.DriftMaxBurst = yc.Jitter.DriftMaxBurst
 	}
 
+	if len(yc.RTP) != 0 {
+		if len(yc.RTP) != 2 || yc.RTP[0] < 1024 || yc.RTP[0]%2 != 0 || yc.RTP[1] <= yc.RTP[0] || yc.RTP[1] > 65535 || yc.RTP[1]%2 != 1 {
+			return Config{}, errors.New("rtp_port_range requires [even start, odd end]")
+		}
+		cfg.RTPStart, cfg.RTPEnd = yc.RTP[0], yc.RTP[1]
+	}
+	cfg.Trusted = yc.Trusted
+	cfg.Aliases = yc.Aliases
+	for _, ip := range cfg.Trusted {
+		if net.ParseIP(ip) == nil {
+			return Config{}, errors.New("invalid trusted_sip_ips")
+		}
+	}
+	for alias, n := range cfg.Aliases {
+		if !(strings.HasPrefix(alias, "@") || strings.HasPrefix(alias, "+") && validNumber(alias)) || !validNumber(n) {
+			return Config{}, errors.New("invalid telegram_aliases")
+		}
+	}
+	cfg.Routes = yc.Routes
+	cfg.Destinations = yc.Destinations
+	cfg.Lines = yc.Lines
+	cfg.BindHost = yc.BindHost
+	if cfg.BindHost == "" {
+		cfg.BindHost = "127.0.0.1"
+	}
+	if net.ParseIP(cfg.BindHost) == nil || (!net.ParseIP(cfg.BindHost).IsLoopback() && len(cfg.Trusted) == 0 && cfg.SIPAuthUser == "") {
+		return Config{}, errors.New("bind_host must be an IP and non-loopback listeners require trusted_sip_ips or digest")
+	}
+	if yc.Call.MaxActiveCalls > 1 || yc.Call.MaxActiveCalls < 0 {
+		return Config{}, errors.New("only one active call is supported per Telegram account")
+	}
+	cfg.MaxActiveCalls = 1
+	if cfg.EstablishTimeout <= 0 || cfg.SampleRate != 48000 || cfg.FrameDuration != 20*time.Millisecond || cfg.SIPBindPort > 65535 || cfg.TGUserID <= 0 {
+		return Config{}, errors.New("require positive timeout and Telegram ID, valid port, 48 kHz mono and 20 ms frames")
+	}
+	for id, n := range cfg.Routes {
+		if id <= 0 || !validNumber(n) {
+			return Config{}, errors.New("invalid inbound_routes mapping")
+		}
+	}
+	for n, id := range cfg.Destinations {
+		if n == "" || id <= 0 {
+			return Config{}, errors.New("invalid sip_routes mapping")
+		}
+	}
+	for name, line := range cfg.Lines {
+		if name == "" || name == "default" || line.Provider == "" || (line.User == "") != (line.Password == "") {
+			return Config{}, errors.New("invalid SIP line")
+		}
+	}
 	return cfg, nil
 }

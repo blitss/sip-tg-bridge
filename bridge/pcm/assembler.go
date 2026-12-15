@@ -10,7 +10,7 @@ type FrameAssembler struct {
 
 func NewFrameAssembler(frameSize int) *FrameAssembler {
 	return &FrameAssembler{
-		frameSize: frameSize,
+		frameSize: max(1, frameSize),
 	}
 }
 

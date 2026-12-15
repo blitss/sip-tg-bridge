@@ -32,7 +32,7 @@ func SIPRegisterRecipient(cfg Config) sip.Uri {
 		recipient.Port = port
 	}
 	if cfg.SIPTransport != "" {
-		recipient.UriParams = sip.HeaderParams{"transport": cfg.SIPTransport}
+		recipient.UriParams = sip.HeaderParams{{K: "transport", V: cfg.SIPTransport}}
 	}
 	return recipient
 }

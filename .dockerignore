@@ -1,0 +1,7 @@
+*
+!scripts/native.sh
+!go.mod
+!go.sum
+!cmd/**
+!third_party/**
+!bridge/**
