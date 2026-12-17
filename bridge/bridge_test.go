@@ -254,3 +254,18 @@ func TestTGToSIPBursts(t *testing.T) {
 		}
 	}
 }
+
+func TestDriftSpeed(t *testing.T) {
+	const target = 2880 // 60ms at 48kHz
+	for _, c := range []struct {
+		level int
+		want  float32
+	}{{target, 1}, {target + 900, 1}, {target - 900, 1}, {0, 0.92}, {3 * target, 1.08}} {
+		if got := driftSpeed(c.level, target); got != c.want {
+			t.Fatalf("level %d: speed %v, want %v", c.level, got, c.want)
+		}
+	}
+	if s := driftSpeed(target+1500, target); s <= 1 || s >= 1.08 {
+		t.Fatalf("40ms over target: speed %v, want a small speed-up", s)
+	}
+}
