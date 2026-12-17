@@ -329,6 +329,10 @@ func (b *MediaBridge) writeSIP() {
 		inBuf     msdk.PCM16Sample
 		tmpCh     msdk.PCM16Sample
 		lastWrite time.Time
+
+		dropped     int
+		lastDropAt  int
+		lastStatsAt = time.Now()
 	)
 	for {
 		select {
@@ -337,17 +341,22 @@ func (b *MediaBridge) writeSIP() {
 			return
 		case <-ticker.C:
 			backlog := len(b.tg.SpeakerFrames())
-			// Keep real-time pace; drop oldest frames if TG backlog grows.
-			if backlog > b.driftTarget {
-				// Drop gradually to avoid audible "time jumps".
-				toDrop := backlog - b.driftTarget
-				if b.driftMaxBurst > 0 && toDrop > b.driftMaxBurst {
-					toDrop = b.driftMaxBurst
+			// Telegram hands over audio in bursts. Dropping a whole 10ms frame every time the
+			// backlog passed driftTarget (30ms by default) chopped speech on every burst, so
+			// keep a cushion of 2x the target and catch up by at most one frame per 200ms.
+			if backlog > 2*b.driftTarget+tgCushion && tgFrameCount-lastDropAt >= 20 {
+				if drainFrames(b.tg.SpeakerFrames(), 1) == 1 {
+					dropped++
+					lastDropAt = tgFrameCount
 				}
-				dropped := drainFrames(b.tg.SpeakerFrames(), toDrop)
-				if dropped > 0 && (dropped >= 10 || tgFrameCount == 0) {
-					b.logger.Warn("tg->sip backlog drop", "dropped_frames", dropped, "backlog_before", backlog, "target", b.driftTarget)
-				}
+			}
+			if backlog > tgHardCap {
+				// Something stalled for over a second: resync instead of carrying the delay.
+				dropped += drainFrames(b.tg.SpeakerFrames(), backlog-2*b.driftTarget)
+			}
+			if time.Since(lastStatsAt) >= 5*time.Second {
+				b.logger.Info("tg->sip stats", "frames", tgFrameCount, "real_frames", realFrameCount, "dropped", dropped, "underflows", tgFrameCount-realFrameCount, "backlog", backlog)
+				lastStatsAt = time.Now()
 			}
 
 			frame := popFrame(b.tg.SpeakerFrames(), silence)
@@ -389,6 +398,13 @@ func (b *MediaBridge) writeSIP() {
 		}
 	}
 }
+
+// tgCushion is extra 10ms frames of Telegram audio held before catching up, on top of 2x driftTarget.
+// tgHardCap (1s) is where the backlog is cut back at once.
+const (
+	tgCushion = 4
+	tgHardCap = 100
+)
 
 func drainFrames(queue <-chan []byte, max int) int {
 	dropped := 0
