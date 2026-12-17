@@ -12,12 +12,14 @@ import (
 
 	"github.com/emiago/diago/media"
 	msdk "github.com/livekit/media-sdk"
+	"github.com/livekit/media-sdk/mixer"
 	"github.com/livekit/protocol/logger"
 	"github.com/pion/rtp"
 
 	"gotgcalls/bridge/endpoints"
 	"gotgcalls/bridge/pcm"
 	"gotgcalls/bridge/pipeline"
+	"gotgcalls/third_party/sonic"
 )
 
 type MediaBridge struct {
@@ -305,109 +307,97 @@ func (b *MediaBridge) writeSIP() {
 		return
 	}
 
-	// media-sdk assumes 20ms frames in its RTP stream timestamping.
-	// We keep TG pacing at 10ms, but only encode/send every 20ms (two TG frames).
-	tgFrameDur := b.tgFormat.FrameDur
-	ticker := time.NewTicker(tgFrameDur)
-	defer ticker.Stop()
-	silence := make([]byte, b.tgFormat.FrameBytes())
-
-	lkInfo := b.sip.LKCodec.Info()
-	enc := b.sip.Sink
-	out := enc.Encode(b.sip.LKCodec, b.tgFormat.SampleRate)
+	// Telegram hands over audio in bursts; SIP wants an even 20ms RTP stream. This is how
+	// livekit/sip feeds a room's audio to a SIP leg (pkg/sip/room.go): frames go into a mixer
+	// input as they arrive and the mixer clocks out 20ms frames, keeping up to 100ms buffered,
+	// re-buffering after starvation and catching up after scheduler stalls.
+	out := b.sip.Sink.Encode(b.sip.LKCodec, b.tgFormat.SampleRate)
 	defer out.Close()
+	var w msdk.PCM16Writer = out
+	if b.sip.Channels == 2 {
+		w = monoToStereo{out}
+	}
+	stats := new(mixer.Stats)
+	mix, err := mixer.NewMixer(w, 20*time.Millisecond, 1, mixer.WithStats(stats), mixer.WithOutputChannel())
+	if err != nil {
+		b.logger.Warn("tg->sip mixer failed", "error", err)
+		return
+	}
+	defer mix.Stop()
+	in := mix.NewInput()
+	defer in.Close()
 
-	// Assemble TG 10ms frames into 20ms PCM16 samples at TG rate.
-	tgSamplesPer10ms := b.tgFormat.FrameBytes() / 2 // interleaved samples
-	assembler := pcm.NewPCM16Assembler(tgSamplesPer10ms * 2)
+	// The two clocks never agree exactly and Telegram's arrive in bursts. Rather than let the
+	// mixer drop audio when full or rebuffer with silence when empty, hold its backlog near
+	// the level it starts playing at by changing Telegram audio's speed a few percent. Sonic
+	// keeps the pitch (like the time-stretch in WebRTC's NetEQ and pjmedia's delay buffer).
+	target := 3 * b.tgFormat.SampleRate / 50 // 60ms: the mixer's start threshold
+	stretch := sonic.New(b.tgFormat.SampleRate, 1)
+	defer stretch.Close()
+	stretched := make(msdk.PCM16Sample, 4096)
+	var speed float32 = 1
 
-	var (
-		tgFrameCount   int
-		sipFrameCount  int
-		realFrameCount int
-
-		inBuf     msdk.PCM16Sample
-		tmpCh     msdk.PCM16Sample
-		lastWrite time.Time
-	)
+	report := time.NewTicker(5 * time.Second)
+	defer report.Stop()
+	var silent uint64
 	for {
 		select {
 		case <-b.ctx.Done():
-			b.logger.Info("writeSIP stopped", "tg_frames", tgFrameCount, "sip_frames", sipFrameCount, "real_frames", realFrameCount)
+			b.logTGToSIP(stats, speed)
 			return
-		case <-ticker.C:
-			backlog := len(b.tg.SpeakerFrames())
-			// Keep real-time pace; drop oldest frames if TG backlog grows.
-			if backlog > b.driftTarget {
-				// Drop gradually to avoid audible "time jumps".
-				toDrop := backlog - b.driftTarget
-				if b.driftMaxBurst > 0 && toDrop > b.driftMaxBurst {
-					toDrop = b.driftMaxBurst
-				}
-				dropped := drainFrames(b.tg.SpeakerFrames(), toDrop)
-				if dropped > 0 && (dropped >= 10 || tgFrameCount == 0) {
-					b.logger.Warn("tg->sip backlog drop", "dropped_frames", dropped, "backlog_before", backlog, "target", b.driftTarget)
-				}
+		case <-report.C:
+			// Mixes without input are silence sent to SIP (the /status "silent ticks").
+			now := stats.Mixes.Load() - stats.MixedFrames.Load()
+			b.underflows.Add(now - silent)
+			silent = now
+			b.logTGToSIP(stats, speed)
+		case frame, ok := <-b.tg.SpeakerFrames():
+			if !ok {
+				return
 			}
-
-			frame := popFrame(b.tg.SpeakerFrames(), silence)
-			tgFrameCount++
-			isSilence := &frame[0] == &silence[0]
-			if isSilence {
-				b.underflows.Add(1)
-			}
-			if !isSilence {
-				realFrameCount++
-			}
-
-			// bytes -> PCM16Sample (TG sample rate)
-			inBuf = pcm.PCM16BytesToSample(inBuf, frame)
-
-			for _, outFrame := range assembler.Push(inBuf) {
-				sipFrameCount++
-
-				// If we are delayed vs wall clock, advance RTP timestamp to avoid "playing in the past".
-				if !lastWrite.IsZero() {
-					dt := time.Since(lastWrite)
-					if dt > b.sipFormat.FrameDur*2 {
-						skip := dt - b.sipFormat.FrameDur
-						if skip > 0 {
-							enc.Delay(uint32(skip.Seconds() * float64(lkInfo.RTPClockRate)))
-						}
-					}
-				}
-
-				// Channel conversion (TG mono <-> SIP stereo) at TG rate, before resample+encode.
-				tmpCh = pcm.PCM16ConvertChannels(tmpCh, outFrame, 1, b.sip.Channels)
-
-				if err := out.WriteSample(tmpCh); err != nil {
-					b.logger.Warn("sip rtp encode/write failed", "error", err)
+			level := int(stats.InputSamples.Load()) - int(stats.InputSamplesDropped.Load()) - int(stats.MixedSamples.Load())
+			speed = driftSpeed(level, target)
+			stretch.SetSpeed(speed)
+			stretch.Write(pcm.PCM16BytesToSample(nil, frame))
+			for n := stretch.Read(stretched); n > 0; n = stretch.Read(stretched) {
+				if err := in.WriteSample(stretched[:n]); err != nil {
+					b.logger.Warn("tg->sip write failed", "error", err)
 					return
 				}
-				lastWrite = time.Now()
 			}
 		}
 	}
 }
 
-func drainFrames(queue <-chan []byte, max int) int {
-	dropped := 0
-	for dropped < max {
-		select {
-		case <-queue:
-			dropped++
-		default:
-			return dropped
-		}
+// driftSpeed maps the mixer backlog to a playback speed: 1 within a third of the target
+// (20ms at 60ms) so steady audio passes through untouched, then proportional to the error,
+// at most 8% either way, which listeners do not notice.
+func driftSpeed(level, target int) float32 {
+	e := float32(level-target) / float32(target)
+	if e > -1.0/3 && e < 1.0/3 {
+		return 1
 	}
-	return dropped
+	return min(max(1+0.12*e, 0.92), 1.08)
 }
 
-func popFrame(queue <-chan []byte, fallback []byte) []byte {
-	select {
-	case frame := <-queue:
-		return frame
-	default:
-		return fallback
-	}
+func (b *MediaBridge) logTGToSIP(s *mixer.Stats, speed float32) {
+	b.logger.Info("tg->sip stats",
+		"speed", speed,
+		"frames_in", s.InputFrames.Load(),
+		"samples_dropped", s.InputSamplesDropped.Load(),
+		"mixes", s.Mixes.Load(),
+		"silent_mixes", s.Mixes.Load()-s.MixedFrames.Load(),
+		"rebuffers", s.Restarts.Load(),
+		"jump_mixes", s.JumpMixes.Load(),
+		"blocked", s.BlockedMixes.Load(),
+	)
+}
+
+// monoToStereo feeds the mono mixer into a two-channel SIP encoder (Opus negotiates 2 channels).
+type monoToStereo struct{ msdk.PCM16Writer }
+
+func (m monoToStereo) WriteSample(s msdk.PCM16Sample) error {
+	st := make(msdk.PCM16Sample, 2*len(s))
+	msdk.MonoToStereo(st, s)
+	return m.PCM16Writer.WriteSample(st)
 }

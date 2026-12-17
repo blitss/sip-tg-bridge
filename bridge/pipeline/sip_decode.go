@@ -45,9 +45,10 @@ func BuildSipDecodeChain(cfg SipDecodeConfig) (msdkrtp.HandlerCloser, error) {
 	if clockRate == 0 {
 		clockRate = info.SampleRate
 	}
-	decoder := msdkrtp.DecodePCM(pcmSink, cfg.Codec, cfg.PayloadType)
+	pcm := newConcealWriter(pcmSink)
+	decoder := msdkrtp.DecodePCM(pcm, cfg.Codec, cfg.PayloadType)
 	var h msdkrtp.Handler = decoder
-	h = newSilenceFiller(h, pcmSink, clockRate, cfg.Log)
+	h = newSilenceFiller(h, pcm, clockRate, cfg.Log)
 	var hc msdkrtp.HandlerCloser = msdkrtp.NewNopCloser(h)
 	if cfg.EnableJitter {
 		hc = msdkrtp.HandleJitter(hc)

@@ -6,6 +6,7 @@ import (
 	"github.com/emiago/diago"
 	"github.com/emiago/diago/media"
 	msdk "github.com/livekit/media-sdk"
+	"github.com/livekit/media-sdk/mixer"
 	"github.com/pion/rtp"
 	"gotgcalls/bridge/endpoints"
 	"gotgcalls/bridge/pcm"
@@ -103,9 +104,14 @@ func TestDialValidation(t *testing.T) {
 	}
 }
 
-type capture struct{ packets []rtp.Packet }
+type capture struct {
+	mu      sync.Mutex
+	packets []rtp.Packet
+}
 
 func (c *capture) WriteRTP(p *rtp.Packet) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.packets = append(c.packets, *p.Clone())
 	return nil
 }
@@ -204,6 +210,71 @@ func TestSamples(t *testing.T) {
 		if cfg.RTPStart != 24000 || cfg.RTPEnd != 24099 || cfg.MaxActiveCalls != 1 || len(cfg.Trusted) != 1 {
 			t.Fatal(path)
 		}
+	}
+}
+
+// Telegram delivers audio in bursts; the SIP side must still get an even 20ms RTP stream
+// with nothing dropped and no silence once playing.
+func TestTGToSIPBursts(t *testing.T) {
+	codec := media.CodecAudioUlaw
+	c, e := endpoints.AudioCodec(codec)
+	if e != nil {
+		t.Fatal(e)
+	}
+	wire := &capture{}
+	w := media.NewRTPPacketWriter(wire, codec)
+	defer w.ClockDisable()
+	out := (&pipeline.PacketSink{Writer: w, Codec: codec}).Encode(c, 48000)
+	st := new(mixer.Stats)
+	mix, e := mixer.NewMixer(out, 20*time.Millisecond, 1, mixer.WithStats(st), mixer.WithOutputChannel())
+	if e != nil {
+		t.Fatal(e)
+	}
+	in := mix.NewInput()
+	frame := make(msdk.PCM16Sample, 480) // 10ms at 48kHz
+	for i := range frame {
+		frame[i] = int16((i%48)*600 - 14000)
+	}
+	for range 25 { // 1s: four 10ms frames every 40ms
+		for range 4 {
+			if e = in.WriteSample(frame); e != nil {
+				t.Fatal(e)
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	mix.Stop()
+	if d := st.InputSamplesDropped.Load(); d != 0 {
+		t.Fatal("dropped samples", d)
+	}
+	if r := st.Restarts.Load(); r > 1 { // one starvation when the input runs dry at the end
+		t.Fatal("rebuffered mid-stream", r)
+	}
+	wire.mu.Lock() // the mixer goroutine may still be finishing its last write
+	pkts := wire.packets
+	wire.mu.Unlock()
+	if len(pkts) < 40 {
+		t.Fatal("packets", len(pkts))
+	}
+	for i, p := range pkts[1:] {
+		if p.Timestamp-pkts[i].Timestamp != codec.SampleTimestamp() {
+			t.Fatal("uneven RTP clock at", i)
+		}
+	}
+}
+
+func TestDriftSpeed(t *testing.T) {
+	const target = 2880 // 60ms at 48kHz
+	for _, c := range []struct {
+		level int
+		want  float32
+	}{{target, 1}, {target + 900, 1}, {target - 900, 1}, {0, 0.92}, {3 * target, 1.08}} {
+		if got := driftSpeed(c.level, target); got != c.want {
+			t.Fatalf("level %d: speed %v, want %v", c.level, got, c.want)
+		}
+	}
+	if s := driftSpeed(target+1500, target); s <= 1 || s >= 1.08 {
+		t.Fatalf("40ms over target: speed %v, want a small speed-up", s)
 	}
 }
 
