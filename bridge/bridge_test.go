@@ -104,9 +104,14 @@ func TestDialValidation(t *testing.T) {
 	}
 }
 
-type capture struct{ packets []rtp.Packet }
+type capture struct {
+	mu      sync.Mutex
+	packets []rtp.Packet
+}
 
 func (c *capture) WriteRTP(p *rtp.Packet) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.packets = append(c.packets, *p.Clone())
 	return nil
 }
@@ -245,11 +250,14 @@ func TestTGToSIPBursts(t *testing.T) {
 	if r := st.Restarts.Load(); r > 1 { // one starvation when the input runs dry at the end
 		t.Fatal("rebuffered mid-stream", r)
 	}
-	if len(wire.packets) < 40 {
-		t.Fatal("packets", len(wire.packets))
+	wire.mu.Lock() // the mixer goroutine may still be finishing its last write
+	pkts := wire.packets
+	wire.mu.Unlock()
+	if len(pkts) < 40 {
+		t.Fatal("packets", len(pkts))
 	}
-	for i, p := range wire.packets[1:] {
-		if p.Timestamp-wire.packets[i].Timestamp != codec.SampleTimestamp() {
+	for i, p := range pkts[1:] {
+		if p.Timestamp-pkts[i].Timestamp != codec.SampleTimestamp() {
 			t.Fatal("uneven RTP clock at", i)
 		}
 	}
