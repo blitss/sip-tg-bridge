@@ -19,6 +19,7 @@ import (
 	"gotgcalls/bridge/endpoints"
 	"gotgcalls/bridge/pcm"
 	"gotgcalls/bridge/pipeline"
+	"gotgcalls/third_party/sonic"
 )
 
 type MediaBridge struct {
@@ -326,34 +327,62 @@ func (b *MediaBridge) writeSIP() {
 	in := mix.NewInput()
 	defer in.Close()
 
+	// The two clocks never agree exactly and Telegram's arrive in bursts. Rather than let the
+	// mixer drop audio when full or rebuffer with silence when empty, hold its backlog near
+	// the level it starts playing at by changing Telegram audio's speed a few percent. Sonic
+	// keeps the pitch (like the time-stretch in WebRTC's NetEQ and pjmedia's delay buffer).
+	target := 3 * b.tgFormat.SampleRate / 50 // 60ms: the mixer's start threshold
+	stretch := sonic.New(b.tgFormat.SampleRate, 1)
+	defer stretch.Close()
+	stretched := make(msdk.PCM16Sample, 4096)
+	var speed float32 = 1
+
 	report := time.NewTicker(5 * time.Second)
 	defer report.Stop()
 	var silent uint64
 	for {
 		select {
 		case <-b.ctx.Done():
-			b.logTGToSIP(stats)
+			b.logTGToSIP(stats, speed)
 			return
 		case <-report.C:
 			// Mixes without input are silence sent to SIP (the /status "silent ticks").
 			now := stats.Mixes.Load() - stats.MixedFrames.Load()
 			b.underflows.Add(now - silent)
 			silent = now
-			b.logTGToSIP(stats)
+			b.logTGToSIP(stats, speed)
 		case frame, ok := <-b.tg.SpeakerFrames():
 			if !ok {
 				return
 			}
-			if err := in.WriteSample(pcm.PCM16BytesToSample(nil, frame)); err != nil {
-				b.logger.Warn("tg->sip write failed", "error", err)
-				return
+			level := int(stats.InputSamples.Load()) - int(stats.InputSamplesDropped.Load()) - int(stats.MixedSamples.Load())
+			speed = driftSpeed(level, target)
+			stretch.SetSpeed(speed)
+			stretch.Write(pcm.PCM16BytesToSample(nil, frame))
+			for n := stretch.Read(stretched); n > 0; n = stretch.Read(stretched) {
+				if err := in.WriteSample(stretched[:n]); err != nil {
+					b.logger.Warn("tg->sip write failed", "error", err)
+					return
+				}
 			}
 		}
 	}
 }
 
-func (b *MediaBridge) logTGToSIP(s *mixer.Stats) {
+// driftSpeed maps the mixer backlog to a playback speed: 1 within a third of the target
+// (20ms at 60ms) so steady audio passes through untouched, then proportional to the error,
+// at most 8% either way, which listeners do not notice.
+func driftSpeed(level, target int) float32 {
+	e := float32(level-target) / float32(target)
+	if e > -1.0/3 && e < 1.0/3 {
+		return 1
+	}
+	return min(max(1+0.12*e, 0.92), 1.08)
+}
+
+func (b *MediaBridge) logTGToSIP(s *mixer.Stats, speed float32) {
 	b.logger.Info("tg->sip stats",
+		"speed", speed,
 		"frames_in", s.InputFrames.Load(),
 		"samples_dropped", s.InputSamplesDropped.Load(),
 		"mixes", s.Mixes.Load(),

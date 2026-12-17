@@ -104,9 +104,14 @@ func TestDialValidation(t *testing.T) {
 	}
 }
 
-type capture struct{ packets []rtp.Packet }
+type capture struct {
+	mu      sync.Mutex
+	packets []rtp.Packet
+}
 
 func (c *capture) WriteRTP(p *rtp.Packet) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.packets = append(c.packets, *p.Clone())
 	return nil
 }
@@ -245,12 +250,30 @@ func TestTGToSIPBursts(t *testing.T) {
 	if r := st.Restarts.Load(); r > 1 { // one starvation when the input runs dry at the end
 		t.Fatal("rebuffered mid-stream", r)
 	}
-	if len(wire.packets) < 40 {
-		t.Fatal("packets", len(wire.packets))
+	wire.mu.Lock() // the mixer goroutine may still be finishing its last write
+	pkts := wire.packets
+	wire.mu.Unlock()
+	if len(pkts) < 40 {
+		t.Fatal("packets", len(pkts))
 	}
-	for i, p := range wire.packets[1:] {
-		if p.Timestamp-wire.packets[i].Timestamp != codec.SampleTimestamp() {
+	for i, p := range pkts[1:] {
+		if p.Timestamp-pkts[i].Timestamp != codec.SampleTimestamp() {
 			t.Fatal("uneven RTP clock at", i)
 		}
+	}
+}
+
+func TestDriftSpeed(t *testing.T) {
+	const target = 2880 // 60ms at 48kHz
+	for _, c := range []struct {
+		level int
+		want  float32
+	}{{target, 1}, {target + 900, 1}, {target - 900, 1}, {0, 0.92}, {3 * target, 1.08}} {
+		if got := driftSpeed(c.level, target); got != c.want {
+			t.Fatalf("level %d: speed %v, want %v", c.level, got, c.want)
+		}
+	}
+	if s := driftSpeed(target+1500, target); s <= 1 || s >= 1.08 {
+		t.Fatalf("40ms over target: speed %v, want a small speed-up", s)
 	}
 }
