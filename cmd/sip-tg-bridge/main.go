@@ -68,6 +68,18 @@ func main() {
 		slog.Warn("telegram getMe failed", "error", err)
 	}
 
+	// Calls and notices need the owner's access hash, and the peer cache starts empty after a
+	// restart: every call then failed with "no peer ... missing from cache" until the owner
+	// wrote again. Recent dialogs carry it, since the owner has messaged this account.
+	if _, err := tgClient.GetInputPeer(cfg.TGUserID); err != nil {
+		if _, err := tgClient.GetDialogs(&tg.DialogOptions{Limit: 100}); err != nil {
+			slog.Warn("loading dialogs failed", "error", err)
+		}
+		if _, err := tgClient.GetInputPeer(cfg.TGUserID); err != nil {
+			slog.Warn("owner not in recent dialogs: send the gateway a message from the owner account", "user_id", cfg.TGUserID)
+		}
+	}
+
 	if err := resolveAliases(tgClient, &cfg); err != nil {
 		slog.Error("Telegram route resolution failed", "error", err)
 		os.Exit(1)
