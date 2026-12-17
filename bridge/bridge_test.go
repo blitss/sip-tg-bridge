@@ -206,3 +206,13 @@ func TestSamples(t *testing.T) {
 		}
 	}
 }
+
+func TestAccountFromUsesPBXDomain(t *testing.T) {
+	h := accountFrom(Config{SIPAuthUser: "100", SIPProvider: "pbx1.onpbx.ru:5060"})
+	if len(h) != 1 || h[0].Value() == "" || !strings.Contains(h[0].Value(), "<sip:100@pbx1.onpbx.ru>;tag=") {
+		t.Fatalf("From = %v", h)
+	}
+	if accountFrom(Config{SIPProvider: "10.0.0.1:5060"}) != nil {
+		t.Fatal("static peer must keep the default From")
+	}
+}

@@ -113,6 +113,9 @@ func (s *Service) Register(ctx context.Context, name string) {
 	for ctx.Err() == nil {
 		t, err := s.sip.RegisterTransaction(ctx, SIPRegisterRecipient(cfg), diago.RegisterOptions{Username: cfg.SIPAuthUser, Password: cfg.SIPAuthPass, Expiry: time.Hour})
 		if err == nil {
+			for _, h := range accountFrom(cfg) {
+				t.Origin.AppendHeader(h)
+			}
 			err = t.Register(ctx)
 		}
 		if err == nil {

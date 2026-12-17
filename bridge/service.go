@@ -190,8 +190,9 @@ func (s *Service) runDial(a *active, inbound bool) error {
 		}
 		return nil
 	}}
+	opts.Headers = accountFrom(cfg)
 	if inbound {
-		opts.Headers = []sip.Header{sip.NewHeader("X-TG-User-ID", strconv.FormatInt(user, 10))}
+		opts.Headers = append(opts.Headers, sip.NewHeader("X-TG-User-ID", strconv.FormatInt(user, 10)))
 	}
 	med, err := d.Invite(setup, opts)
 	early := errors.Is(err, diago.ErrClientEarlyMedia)
