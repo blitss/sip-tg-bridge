@@ -6,6 +6,7 @@ import (
 	"github.com/emiago/diago"
 	"github.com/emiago/diago/media"
 	msdk "github.com/livekit/media-sdk"
+	"github.com/livekit/media-sdk/mixer"
 	"github.com/pion/rtp"
 	"gotgcalls/bridge/endpoints"
 	"gotgcalls/bridge/pcm"
@@ -203,6 +204,53 @@ func TestSamples(t *testing.T) {
 		}
 		if cfg.RTPStart != 24000 || cfg.RTPEnd != 24099 || cfg.MaxActiveCalls != 1 || len(cfg.Trusted) != 1 {
 			t.Fatal(path)
+		}
+	}
+}
+
+// Telegram delivers audio in bursts; the SIP side must still get an even 20ms RTP stream
+// with nothing dropped and no silence once playing.
+func TestTGToSIPBursts(t *testing.T) {
+	codec := media.CodecAudioUlaw
+	c, e := endpoints.AudioCodec(codec)
+	if e != nil {
+		t.Fatal(e)
+	}
+	wire := &capture{}
+	w := media.NewRTPPacketWriter(wire, codec)
+	defer w.ClockDisable()
+	out := (&pipeline.PacketSink{Writer: w, Codec: codec}).Encode(c, 48000)
+	st := new(mixer.Stats)
+	mix, e := mixer.NewMixer(out, 20*time.Millisecond, 1, mixer.WithStats(st), mixer.WithOutputChannel())
+	if e != nil {
+		t.Fatal(e)
+	}
+	in := mix.NewInput()
+	frame := make(msdk.PCM16Sample, 480) // 10ms at 48kHz
+	for i := range frame {
+		frame[i] = int16((i%48)*600 - 14000)
+	}
+	for range 25 { // 1s: four 10ms frames every 40ms
+		for range 4 {
+			if e = in.WriteSample(frame); e != nil {
+				t.Fatal(e)
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	mix.Stop()
+	if d := st.InputSamplesDropped.Load(); d != 0 {
+		t.Fatal("dropped samples", d)
+	}
+	if r := st.Restarts.Load(); r > 1 { // one starvation when the input runs dry at the end
+		t.Fatal("rebuffered mid-stream", r)
+	}
+	if len(wire.packets) < 40 {
+		t.Fatal("packets", len(wire.packets))
+	}
+	for i, p := range wire.packets[1:] {
+		if p.Timestamp-wire.packets[i].Timestamp != codec.SampleTimestamp() {
+			t.Fatal("uneven RTP clock at", i)
 		}
 	}
 }
