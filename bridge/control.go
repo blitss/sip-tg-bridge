@@ -111,24 +111,40 @@ func (s *Service) Register(ctx context.Context, name string) {
 	}
 	retry := time.Second
 	for ctx.Err() == nil {
-		t, err := s.sip.RegisterTransaction(ctx, SIPRegisterRecipient(cfg), diago.RegisterOptions{Username: cfg.SIPAuthUser, Password: cfg.SIPAuthPass, Expiry: time.Hour})
+		// A trusted host resolving to new addresses usually means the provider moved: end this
+		// registration so the next REGISTER reaches the new server instead of waiting out the hour.
+		rctx, moved := context.WithCancel(ctx)
+		go func(ch <-chan struct{}) {
+			select {
+			case <-ch:
+				moved()
+			case <-rctx.Done():
+			}
+		}(s.trusted.changes())
+		t, err := s.sip.RegisterTransaction(rctx, SIPRegisterRecipient(cfg), diago.RegisterOptions{Username: cfg.SIPAuthUser, Password: cfg.SIPAuthPass, Expiry: time.Hour})
 		if err == nil {
 			for _, h := range accountFrom(cfg) {
 				t.Origin.AppendHeader(h)
 			}
-			err = t.Register(ctx)
+			err = t.Register(rctx)
 		}
 		if err == nil {
 			s.registration(name, "registered")
 			retry = time.Second
-			err = t.QualifyLoop(ctx)
+			err = t.QualifyLoop(rctx)
 			if ctx.Err() != nil {
+				moved()
 				closeCtx, done := context.WithTimeout(context.Background(), 3*time.Second)
 				_ = t.Unregister(closeCtx)
 				done()
 				return
 			}
 		}
+		if ctx.Err() == nil && rctx.Err() != nil {
+			moved()
+			continue
+		}
+		moved()
 		if ctx.Err() != nil {
 			return
 		}

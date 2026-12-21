@@ -5,7 +5,7 @@ telegram:
   session: session.dat
   user_id: 123456789
 bind_host: 127.0.0.1
-trusted_sip_ips: [127.0.0.1]
+trusted_sip_hosts: [127.0.0.1]
 rtp_port_range: [24000, 24099]
 sip:
   provider_host: 127.0.0.1:5060

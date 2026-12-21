@@ -50,6 +50,7 @@ type Service struct {
 	notify          NotifyFunc
 	contacts        *Contacts
 	callerID        func(first, last string)
+	trusted         *trustedHosts
 }
 
 func NewService(cfg Config, sip *diago.Diago, tg *ubot.Context, logger *slog.Logger, opts ...ServiceOption) *Service {
@@ -70,6 +71,7 @@ func NewService(cfg Config, sip *diago.Diago, tg *ubot.Context, logger *slog.Log
 		logger:        logger,
 		registrations: map[string]string{}, tgSessions: map[int64]*endpoints.TgEndpoint{},
 		authServer: authServer,
+		trusted:    newTrustedHosts(cfg.Trusted),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -98,6 +100,7 @@ func WithNotify(fn NotifyFunc) ServiceOption {
 }
 
 func (s *Service) Start(ctx context.Context) error {
+	s.trusted.run(ctx, s.logger)
 	s.tg.OnFrame(s.handleTGFrame)
 	s.tg.OnIncomingCall(func(_ *ubot.Context, id int64) {
 		number, ok := s.cfg.Routes[id]
@@ -418,15 +421,13 @@ func parseSDPTimeAttr(attrs []string, key string) (int, bool) {
 }
 
 func (s *Service) authorizeInboundSIP(dialog *diago.DialogServerSession, logger *slog.Logger) error {
-	if len(s.cfg.Trusted) > 0 {
-		host, _, err := net.SplitHostPort(dialog.InviteRequest.MessageData.Source())
-		if err == nil {
-			for _, ip := range s.cfg.Trusted {
-				if net.ParseIP(host).Equal(net.ParseIP(ip)) {
-					return nil
-				}
-			}
+	if s.trusted.configured() {
+		source := dialog.InviteRequest.MessageData.Source()
+		host, _, err := net.SplitHostPort(source)
+		if err == nil && s.trusted.trusts(net.ParseIP(host)) {
+			return nil
 		}
+		logger.Warn("rejected SIP call from untrusted source", "source", source, "from", dialog.FromUser(), "to", dialog.ToUser())
 		_ = dialog.Respond(403, "Forbidden", nil)
 		return errors.New("untrusted SIP source")
 	}
