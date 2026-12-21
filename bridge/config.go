@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -61,7 +62,8 @@ type Config struct {
 
 type yamlConfig struct {
 	RTP          []int             `yaml:"rtp_port_range"`
-	Trusted      []string          `yaml:"trusted_sip_ips"`
+	Trusted      []string          `yaml:"trusted_sip_hosts"`
+	TrustedIPs   []string          `yaml:"trusted_sip_ips"` // older name, still accepted
 	Aliases      map[string]string `yaml:"telegram_aliases"`
 	Routes       map[int64]string  `yaml:"inbound_routes"`
 	Destinations map[string]int64  `yaml:"sip_routes"`
@@ -229,11 +231,11 @@ func LoadConfig(path string) (Config, error) {
 		}
 		cfg.RTPStart, cfg.RTPEnd = yc.RTP[0], yc.RTP[1]
 	}
-	cfg.Trusted = yc.Trusted
+	cfg.Trusted = append(yc.Trusted, yc.TrustedIPs...)
 	cfg.Aliases = yc.Aliases
-	for _, ip := range cfg.Trusted {
-		if net.ParseIP(ip) == nil {
-			return Config{}, errors.New("invalid trusted_sip_ips")
+	for _, h := range cfg.Trusted {
+		if net.ParseIP(h) == nil && !hostnamePattern.MatchString(h) {
+			return Config{}, errors.New("invalid trusted_sip_hosts entry: " + h)
 		}
 	}
 	for alias, n := range cfg.Aliases {
@@ -249,7 +251,7 @@ func LoadConfig(path string) (Config, error) {
 		cfg.BindHost = "127.0.0.1"
 	}
 	if net.ParseIP(cfg.BindHost) == nil || (!net.ParseIP(cfg.BindHost).IsLoopback() && len(cfg.Trusted) == 0 && cfg.SIPAuthUser == "") {
-		return Config{}, errors.New("bind_host must be an IP and non-loopback listeners require trusted_sip_ips or digest")
+		return Config{}, errors.New("bind_host must be an IP and non-loopback listeners require trusted_sip_hosts or digest")
 	}
 	if yc.Call.MaxActiveCalls > 1 || yc.Call.MaxActiveCalls < 0 {
 		return Config{}, errors.New("only one active call is supported per Telegram account")
@@ -275,3 +277,5 @@ func LoadConfig(path string) (Config, error) {
 	}
 	return cfg, nil
 }
+
+var hostnamePattern = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}\.?$`)

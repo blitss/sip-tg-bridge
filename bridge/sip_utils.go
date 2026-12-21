@@ -38,7 +38,7 @@ func SIPRegisterRecipient(cfg Config) sip.Uri {
 }
 
 // accountFrom puts the line's account in From. Left empty, sipgo fills in the bridge's own
-// host, and hosted PBXs such as onlinepbx answer REGISTER/INVITE with 403 unless the From
+// host, and some hosted PBXs answer REGISTER/INVITE with 403 unless the From
 // domain is the PBX domain the account lives on. Static peers (no auth_user) keep the default.
 func accountFrom(cfg Config) []sip.Header {
 	if cfg.SIPAuthUser == "" {

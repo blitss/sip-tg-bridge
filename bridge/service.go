@@ -48,6 +48,9 @@ type Service struct {
 	authServer      *diago.DigestAuthServer
 	tgFrameLogCount atomic.Int64
 	notify          NotifyFunc
+	contacts        *Contacts
+	callerID        func(first, last string)
+	trusted         *trustedHosts
 }
 
 func NewService(cfg Config, sip *diago.Diago, tg *ubot.Context, logger *slog.Logger, opts ...ServiceOption) *Service {
@@ -68,6 +71,7 @@ func NewService(cfg Config, sip *diago.Diago, tg *ubot.Context, logger *slog.Log
 		logger:        logger,
 		registrations: map[string]string{}, tgSessions: map[int64]*endpoints.TgEndpoint{},
 		authServer: authServer,
+		trusted:    newTrustedHosts(cfg.Trusted),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -78,6 +82,17 @@ func NewService(cfg Config, sip *diago.Diago, tg *ubot.Context, logger *slog.Log
 type ServiceOption func(*Service)
 
 func WithPanel(f func(string, string)) ServiceOption { return func(s *Service) { s.panel = f } }
+
+// WithCallerID sets a hook that names the gateway account after the caller for the length of
+// an incoming call, so the phone's call screen shows who is calling; ("", "") restores it.
+func WithCallerID(fn func(first, last string)) ServiceOption {
+	return func(s *Service) { s.callerID = fn }
+}
+
+func WithContacts(c *Contacts) ServiceOption {
+	return func(s *Service) { s.contacts = c }
+}
+
 func WithNotify(fn NotifyFunc) ServiceOption {
 	return func(s *Service) {
 		s.notify = fn
@@ -85,6 +100,7 @@ func WithNotify(fn NotifyFunc) ServiceOption {
 }
 
 func (s *Service) Start(ctx context.Context) error {
+	s.trusted.run(ctx, s.logger)
 	s.tg.OnFrame(s.handleTGFrame)
 	s.tg.OnIncomingCall(func(_ *ubot.Context, id int64) {
 		number, ok := s.cfg.Routes[id]
@@ -123,6 +139,14 @@ func (s *Service) receive(parent context.Context, d *diago.DialogServerSession) 
 		return
 	}
 	go s.notifyIncomingCall(user, d.FromUser(), d.ToUser())
+	if s.callerID != nil {
+		first, last := d.FromUser(), ""
+		if name := s.contacts.Name(d.FromUser()); name != "" {
+			first, last = name, d.FromUser()
+		}
+		s.callerID(first, last)
+		defer s.callerID("", "")
+	}
 	setup, cancel := context.WithTimeout(a.ctx, s.cfg.EstablishTimeout)
 	defer cancel()
 	tg, err := s.startTGCall(setup, user, false)
@@ -397,15 +421,13 @@ func parseSDPTimeAttr(attrs []string, key string) (int, bool) {
 }
 
 func (s *Service) authorizeInboundSIP(dialog *diago.DialogServerSession, logger *slog.Logger) error {
-	if len(s.cfg.Trusted) > 0 {
-		host, _, err := net.SplitHostPort(dialog.InviteRequest.MessageData.Source())
-		if err == nil {
-			for _, ip := range s.cfg.Trusted {
-				if net.ParseIP(host).Equal(net.ParseIP(ip)) {
-					return nil
-				}
-			}
+	if s.trusted.configured() {
+		source := dialog.InviteRequest.MessageData.Source()
+		host, _, err := net.SplitHostPort(source)
+		if err == nil && s.trusted.trusts(net.ParseIP(host)) {
+			return nil
 		}
+		logger.Warn("rejected SIP call from untrusted source", "source", source, "from", dialog.FromUser(), "to", dialog.ToUser())
 		_ = dialog.Respond(403, "Forbidden", nil)
 		return errors.New("untrusted SIP source")
 	}
@@ -428,7 +450,7 @@ func (s *Service) notifyIncomingCall(chatID int64, from string, to string) {
 	if s.notify == nil {
 		return
 	}
-	msg := fmt.Sprintf("Incoming call from %s", from)
+	msg := fmt.Sprintf("Incoming call from %s", s.contacts.Label(from))
 	if to != "" {
 		msg += fmt.Sprintf(" to %s", to)
 	}

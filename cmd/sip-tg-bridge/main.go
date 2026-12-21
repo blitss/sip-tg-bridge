@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -119,7 +121,23 @@ func main() {
 			}
 		}
 	}
+	// The vCard export and the names the owner assigns live on the data volume, never in git.
+	contacts := bridge.LoadContacts("contacts.vcf", "contacts.json")
+	// The gateway's own name is kept on the data volume, so a restart mid-call cannot mistake
+	// a caller's name for it.
+	idle := gatewayName(tgClient)
+	callerID := func(first, last string) {
+		if first == "" {
+			first, last = idle[0], idle[1]
+		}
+		if _, err := tgClient.AccountUpdateProfile(clip(first), clip(last), ""); err != nil {
+			logger.Warn("renaming gateway failed", "error", err)
+		}
+	}
+	callerID("", "")
 	service := bridge.NewService(cfg, sipBridge, tgBridge, logger,
+		bridge.WithContacts(contacts),
+		bridge.WithCallerID(callerID),
 		bridge.WithPanel(panel), bridge.WithNotify(func(chatID int64, text string) {
 			if _, err := tgClient.SendMessage(chatID, text); err != nil {
 				logger.Warn("tg notify failed", "chat_id", chatID, "error", err)
@@ -138,6 +156,30 @@ func main() {
 		return nil
 	}
 	tgClient.On("message:^/", commands)
+	// Replying to a call notice with a name saves it for that number; a like confirms.
+	tgClient.On("message", func(m *tg.NewMessage) error {
+		// In a private chat gogram's SenderID is the chat, so authorship comes from Out.
+		if !m.IsPrivate() || m.Message.Out || m.ChatID() != cfg.TGUserID || !m.IsReply() || strings.HasPrefix(m.Text(), "/") {
+			return nil
+		}
+		orig, err := m.GetReplyMessage()
+		if err != nil || !orig.Message.Out {
+			logger.Info("reply ignored: not to a gateway notice", "error", err)
+			return nil
+		}
+		number, err := contacts.Remember(orig.Text(), m.Text())
+		if err != nil {
+			logger.Warn("saving contact failed", "error", err)
+			return nil
+		}
+		if number != "" {
+			logger.Info("contact saved from reply", "number", number)
+			if err := m.React("👍"); err != nil {
+				logger.Warn("reaction failed", "error", err)
+			}
+		}
+		return nil
+	})
 	if bot != nil {
 		bot.On("message:^/", commands)
 		bot.AddCallbackHandler(string(tg.OnCallbackQuery), func(q *tg.CallbackQuery) error {
@@ -165,4 +207,25 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("shutdown complete")
+}
+
+func gatewayName(c *tg.Client) [2]string {
+	var n [2]string
+	if b, err := os.ReadFile("gateway-name.json"); err == nil && json.Unmarshal(b, &n) == nil && n[0] != "" {
+		return n
+	}
+	if me, err := c.GetMe(); err == nil && me != nil {
+		n = [2]string{me.FirstName, me.LastName}
+		b, _ := json.Marshal(n)
+		_ = os.WriteFile("gateway-name.json", b, 0o600)
+	}
+	return n
+}
+
+// clip keeps a name within Telegram's 64-character limit.
+func clip(s string) string {
+	if r := []rune(s); len(r) > 64 {
+		return string(r[:64])
+	}
+	return s
 }
