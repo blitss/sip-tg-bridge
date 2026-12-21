@@ -127,6 +127,7 @@ func (s *Service) receive(parent context.Context, d *diago.DialogServerSession) 
 	defer cancel()
 	tg, err := s.startTGCall(setup, user, false)
 	if err != nil {
+		s.logger.Warn("incoming SIP call: Telegram leg failed", "from", d.FromUser(), "error", err, "sip_cancelled", d.Context().Err() != nil)
 		if d.Context().Err() == nil {
 			_ = d.Respond(480, "Telegram unavailable", nil)
 		}
