@@ -49,6 +49,7 @@ type Service struct {
 	tgFrameLogCount atomic.Int64
 	notify          NotifyFunc
 	contacts        *Contacts
+	callerID        func(first, last string)
 }
 
 func NewService(cfg Config, sip *diago.Diago, tg *ubot.Context, logger *slog.Logger, opts ...ServiceOption) *Service {
@@ -79,6 +80,13 @@ func NewService(cfg Config, sip *diago.Diago, tg *ubot.Context, logger *slog.Log
 type ServiceOption func(*Service)
 
 func WithPanel(f func(string, string)) ServiceOption { return func(s *Service) { s.panel = f } }
+
+// WithCallerID sets a hook that names the gateway account after the caller for the length of
+// an incoming call, so the phone's call screen shows who is calling; ("", "") restores it.
+func WithCallerID(fn func(first, last string)) ServiceOption {
+	return func(s *Service) { s.callerID = fn }
+}
+
 func WithContacts(c *Contacts) ServiceOption {
 	return func(s *Service) { s.contacts = c }
 }
@@ -128,6 +136,14 @@ func (s *Service) receive(parent context.Context, d *diago.DialogServerSession) 
 		return
 	}
 	go s.notifyIncomingCall(user, d.FromUser(), d.ToUser())
+	if s.callerID != nil {
+		first, last := d.FromUser(), ""
+		if name := s.contacts.Name(d.FromUser()); name != "" {
+			first, last = name, d.FromUser()
+		}
+		s.callerID(first, last)
+		defer s.callerID("", "")
+	}
 	setup, cancel := context.WithTimeout(a.ctx, s.cfg.EstablishTimeout)
 	defer cancel()
 	tg, err := s.startTGCall(setup, user, false)
