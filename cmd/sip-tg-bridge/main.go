@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -119,7 +120,10 @@ func main() {
 			}
 		}
 	}
+	// The vCard export and the names the owner assigns live on the data volume, never in git.
+	contacts := bridge.LoadContacts("contacts.vcf", "contacts.json")
 	service := bridge.NewService(cfg, sipBridge, tgBridge, logger,
+		bridge.WithContacts(contacts),
 		bridge.WithPanel(panel), bridge.WithNotify(func(chatID int64, text string) {
 			if _, err := tgClient.SendMessage(chatID, text); err != nil {
 				logger.Warn("tg notify failed", "chat_id", chatID, "error", err)
@@ -138,6 +142,25 @@ func main() {
 		return nil
 	}
 	tgClient.On("message:^/", commands)
+	// Replying to a call notice with a name saves it for that number; a like confirms.
+	tgClient.On("message", func(m *tg.NewMessage) error {
+		if !m.IsPrivate() || m.SenderID() != cfg.TGUserID || !m.IsReply() || strings.HasPrefix(m.Text(), "/") {
+			return nil
+		}
+		orig, err := m.GetReplyMessage()
+		if err != nil || orig.SenderID() == cfg.TGUserID {
+			return nil
+		}
+		number, err := contacts.Remember(orig.Text(), m.Text())
+		if err != nil {
+			logger.Warn("saving contact failed", "error", err)
+			return nil
+		}
+		if number != "" {
+			return m.React("👍")
+		}
+		return nil
+	})
 	if bot != nil {
 		bot.On("message:^/", commands)
 		bot.AddCallbackHandler(string(tg.OnCallbackQuery), func(q *tg.CallbackQuery) error {

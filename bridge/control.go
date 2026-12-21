@@ -64,7 +64,7 @@ func (s *Service) finish(a *active) {
 	if !a.answered.IsZero() {
 		result = time.Since(a.answered).Round(time.Second).String()
 	}
-	entry := fmt.Sprintf("%s %s %s [%s] %s", a.started.UTC().Format("01-02 15:04Z"), a.direction, a.number, a.line, result)
+	entry := fmt.Sprintf("%s %s %s [%s] %s", a.started.UTC().Format("01-02 15:04Z"), a.direction, s.contacts.Label(a.number), a.line, result)
 	s.history = append([]string{entry}, s.history...)
 	s.history = s.history[:min(20, len(s.history))]
 	s.mu.Unlock()

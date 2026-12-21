@@ -48,6 +48,7 @@ type Service struct {
 	authServer      *diago.DigestAuthServer
 	tgFrameLogCount atomic.Int64
 	notify          NotifyFunc
+	contacts        *Contacts
 }
 
 func NewService(cfg Config, sip *diago.Diago, tg *ubot.Context, logger *slog.Logger, opts ...ServiceOption) *Service {
@@ -78,6 +79,10 @@ func NewService(cfg Config, sip *diago.Diago, tg *ubot.Context, logger *slog.Log
 type ServiceOption func(*Service)
 
 func WithPanel(f func(string, string)) ServiceOption { return func(s *Service) { s.panel = f } }
+func WithContacts(c *Contacts) ServiceOption {
+	return func(s *Service) { s.contacts = c }
+}
+
 func WithNotify(fn NotifyFunc) ServiceOption {
 	return func(s *Service) {
 		s.notify = fn
@@ -428,7 +433,7 @@ func (s *Service) notifyIncomingCall(chatID int64, from string, to string) {
 	if s.notify == nil {
 		return
 	}
-	msg := fmt.Sprintf("Incoming call from %s", from)
+	msg := fmt.Sprintf("Incoming call from %s", s.contacts.Label(from))
 	if to != "" {
 		msg += fmt.Sprintf(" to %s", to)
 	}
