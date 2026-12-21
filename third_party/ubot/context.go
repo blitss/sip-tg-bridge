@@ -5,8 +5,10 @@ package ubot
 import (
 	"context"
 	"errors"
+	"fmt"
 	tg "github.com/amarnathcjd/gogram/telegram"
 	nt "gotgcalls/third_party/ntgcalls"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -91,6 +93,7 @@ func NewInstance(app *tg.Client) *Context {
 	})
 	c.binding.OnConnectionChange(func(k int64, n nt.NetworkInfo) {
 		if p := c.find(0, k, 0); p != nil {
+			slog.Info("tg: connection state", "user", p.user, "state", n.State)
 			switch n.State {
 			case nt.Connected:
 				select {
@@ -135,6 +138,7 @@ func NewInstance(app *tg.Client) *Context {
 			}
 			return nil
 		case *tg.PhoneCallDiscarded:
+			slog.Info("tg: call discarded", "call_id", a.ID, "reason", fmt.Sprintf("%T", a.Reason), "need_debug", a.NeedDebug, "duration", a.Duration)
 			if p = c.find(0, 0, a.ID); p != nil {
 				p.end()
 			}
