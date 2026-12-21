@@ -158,11 +158,13 @@ func main() {
 	tgClient.On("message:^/", commands)
 	// Replying to a call notice with a name saves it for that number; a like confirms.
 	tgClient.On("message", func(m *tg.NewMessage) error {
-		if !m.IsPrivate() || m.SenderID() != cfg.TGUserID || !m.IsReply() || strings.HasPrefix(m.Text(), "/") {
+		// In a private chat gogram's SenderID is the chat, so authorship comes from Out.
+		if !m.IsPrivate() || m.Message.Out || m.ChatID() != cfg.TGUserID || !m.IsReply() || strings.HasPrefix(m.Text(), "/") {
 			return nil
 		}
 		orig, err := m.GetReplyMessage()
-		if err != nil || orig.SenderID() == cfg.TGUserID {
+		if err != nil || !orig.Message.Out {
+			logger.Info("reply ignored: not to a gateway notice", "error", err)
 			return nil
 		}
 		number, err := contacts.Remember(orig.Text(), m.Text())
@@ -171,7 +173,10 @@ func main() {
 			return nil
 		}
 		if number != "" {
-			return m.React("👍")
+			logger.Info("contact saved from reply", "number", number)
+			if err := m.React("👍"); err != nil {
+				logger.Warn("reaction failed", "error", err)
+			}
 		}
 		return nil
 	})
